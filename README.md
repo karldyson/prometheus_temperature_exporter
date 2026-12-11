@@ -17,6 +17,7 @@ basket is too cold, etc.
 - **Temperature, humidity and CO2**: each is exported for the locations that send it (e.g. humidity from an SHT30, CO2 from an SCD41)
 - **Locations**: several sensors can report for one location (e.g. an SHT30 and an SCD41 both named `Kitchen`)
 - **Health metrics**: spot a location that stops sending, and a sensor that stops giving good values
+- **Sensor recovery events**: count each time a unit's sensor got stuck and what the unit did to fix it, so you can alert on it
 - **Per-location ranges**: discard implausible values (e.g. a DS18B20's 85.0 power-on value) with a range per sensor
 - **Robust**: a malformed packet is logged and skipped rather than stopping the daemon
 - **Grafana dashboards**: an environment overview of all locations, with linked detail dashboards for temperature, humidity and CO2 in [`grafana/`](grafana/) (see [Dashboards](#dashboards))
@@ -100,6 +101,8 @@ the heating system, loft, outside etc., will.
 | `sensor_measurement_last_seen_timestamp` | `friendly_name`, `sensor_name`, `measurement` | When we last accepted that measurement for the location. Each measurement at a location comes from one sensor, so this is what catches a single dead sensor in a shared location. |
 | `sensor_measurement_rejected_total` | `sensor_name`, `measurement`, `reason` | Count of discarded measurements; `reason` is `invalid` or `out_of_range` |
 | `sensor_info` | `sensor_name`, `sensor_id`, `model`, `fw`, `version` | Always `1`; one series per sensor at each location, with the sensor's details as labels. `sensor_id` is the packet's `sensor` field. Fields an older probe doesn't send are empty. When they change, that sensor's old label set is removed. |
+| `sensor_events_total` | `sensor_name`, `sensor_id`, `event`, `action` | How many [event packets](#event-packets) arrived: a sensor stopped giving data, and the probe's attempts to fix it. Use it for graphs and history. |
+| `sensor_event_last_timestamp` | `sensor_name`, `sensor_id`, `event`, `action` | When that event last arrived. **Use this one for alerts** (see [Alerts](#alerts)). |
 
 The `sensor_name` label carries the **location** (the label name is kept so existing graphs carry on working).
 
@@ -136,7 +139,7 @@ and an older probe with a DS18B20:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `type` | yes | `"reading"`, or `"temperature"` from older probes (still accepted). Packets of any other type are ignored. |
+| `type` | yes | `"reading"`, or `"temperature"` from older probes (still accepted). `"event"` packets are counted separately (see [Event packets](#event-packets)). Packets of any other type are ignored. |
 | `name` | yes | The location, becomes `sensor_name` (spaces removed) and `friendly_name` |
 | `temperature` | no | Celsius |
 | `humidity` | no | Relative humidity, % |
@@ -152,6 +155,40 @@ out or send `null`, never a made-up value. Either way, that measurement's
 `sensor_measurement_last_seen_timestamp` stops advancing, which is what the alerts below look for.
 
 **Deploy the daemon (2.0.0 or later) before any probe that sends `"type": "reading"`**: 1.x ignores those packets.
+
+### Event packets
+
+From firmware 3.3.0, a unit also sends `"type": "event"` packets when a sensor stops giving data and the unit tries to fix it. Today only the SCD4x CO2 sensor sends them. For example:
+
+```json
+{"type": "event", "event": "attempt", "action": "reinit", "attempt": 3, "ok": true, "model": "scd41", "name": "MainBedroom", "sensor": "1cab65073b57", "status": "0x0000", "since_data_s": 52, "uptime_s": 3601, "fw": "1.29.0", "version": "3.3.0"}
+```
+
+`event` is one of:
+
+| `event` | Means |
+|---|---|
+| `stall` | The sensor has given no new data for about 15 s |
+| `attempt` | The unit tried to fix it, using `action` |
+| `failed` | About 15 s after that attempt, still no data |
+| `recovered` | Data is back; `action` is the last attempt made, so the one that worked |
+
+`action` is what the attempt did. The unit tries them in this order:
+
+| `action` | What it does |
+|---|---|
+| `restart` | Stops and starts the sensor (tried twice) |
+| `reinit` | Makes the sensor reload its saved settings |
+| `power_down` | Switches the sensor's insides off and on (SCD41/SCD43 only) |
+
+How the daemon handles them:
+
+- Each event is counted in `sensor_events_total` and timestamped in `sensor_event_last_timestamp`, labelled by location, sensor, event and action. A `stall` has no action, so it's labelled `action="none"`.
+- An event name or action the daemon doesn't know is logged and ignored. That keeps the number of series small.
+- An event isn't a reading. It doesn't update `sensor_last_seen_timestamp` or any measurement.
+- The other fields are for people reading the daemon's log; they aren't exported.
+
+Older daemons ignore event packets, so units and the daemon can be upgraded in either order.
 
 ### Glossary
 
@@ -240,6 +277,21 @@ Some suggested health alerts:
 
 The `max_over_time(...[1d])` keeps the first two alerting if the daemon restarts while something is
 already broken (the daemon won't recreate a series it hasn't heard from since it started).
+
+Alerts for a sensor that stopped giving data (needs firmware 3.3.0 or later). Each fires for 15 minutes after the event, then clears by itself:
+
+- A deeper fix was tried (`reinit` or `power_down`), whether it worked or not:
+  `time() - sensor_event_last_timestamp{event="attempt", action=~"reinit|power_down"} < 900`
+- It worked:
+  `time() - sensor_event_last_timestamp{event="recovered", action=~"reinit|power_down"} < 900`
+- It didn't work:
+  `time() - sensor_event_last_timestamp{event="failed", action=~"reinit|power_down"} < 900`
+
+To hear about every stall, including those a simple restart fixes, use `event="stall"` instead.
+
+These use the timestamp, not `increase(sensor_events_total[...])`. The first event from a sensor creates a new counter series that starts at 1. `increase()` sees no rise, so it would miss the first event, which is the one you most want to hear about.
+
+Each alert's labels say which location (`sensor_name`), which `event` and which `action`, so you can put them in the notification text.
 
 ## TODO
 
