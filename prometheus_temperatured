@@ -11,7 +11,7 @@
 
  See the LICENSE file for the full text of the license.
 
- Last Updated: November 2026
+ Last Updated: December 2026
 """
 
 import socket
@@ -38,7 +38,7 @@ class config:
 """
 our version number
 """
-version = '3.1.0'
+version = '3.2.0'
 
 """
 the packet types we accept
@@ -46,6 +46,16 @@ the packet types we accept
 and may carry any mix of measurements
 """
 PACKET_TYPES = ("temperature", "reading")
+
+"""
+event packets ("type": "event", pico-temperature 3.3.0+) report a sensor that stopped giving data
+and the probe's attempts to recover it; we count only the event and action names we know, so a
+bad or newer probe can't create an endless number of label sets
+a stall has no action, so it's counted with action "none"
+"""
+EVENT_TYPE = "event"
+EVENT_NAMES = ("stall", "attempt", "failed", "recovered")
+EVENT_ACTIONS = ("restart", "reinit", "power_down")
 
 """
 define our usage
@@ -105,6 +115,8 @@ single sensor stops giving us good values while others at the same location are 
 sensor_measurement_rejected counts measurements we discarded, and why
 sensor_info carries each sensor's model, firmware and version as labels with a constant value of 1,
 keyed by location and the packet's sensor field (sensor_id)
+sensor_events counts event packets; sensor_event_last_timestamp is when each one last arrived. Alerts
+should use the timestamp: a counter series that's brand new starts at 1, so increase() misses it
 """
 temp_gauge = Gauge('temperature', "Temperature (Celsius)", ['friendly_name', 'sensor_name'])
 humidity_gauge = Gauge('humidity', "Relative Humidity (%)", ['friendly_name', 'sensor_name'])
@@ -113,6 +125,8 @@ last_seen_gauge = Gauge('sensor_last_seen_timestamp', "Probe Last Seen Timestamp
 measurement_last_seen_gauge = Gauge('sensor_measurement_last_seen_timestamp', "Measurement Last Accepted Timestamp", ['friendly_name', 'sensor_name', 'measurement'])
 rejected_counter = Counter('sensor_measurement_rejected', "Measurements Rejected", ['sensor_name', 'measurement', 'reason'])
 info_gauge = Gauge('sensor_info', "Sensor Information", ['sensor_name', 'sensor_id', 'model', 'fw', 'version'])
+events_counter = Counter('sensor_events', "Sensor Events (stalls and recovery attempts)", ['sensor_name', 'sensor_id', 'event', 'action'])
+event_last_gauge = Gauge('sensor_event_last_timestamp', "Sensor Event Last Received Timestamp", ['sensor_name', 'sensor_id', 'event', 'action'])
 
 """
 the measurements we know about: the packet field, the gauge it updates, and the built-in
@@ -204,6 +218,25 @@ def check_measurement(value, limits):
 	return None
 
 """
+record an event packet: count it and timestamp it, if we know its event and action names
+returns a reason string if it was ignored, or None
+"""
+def record_event(sensor, stripped_name):
+	event = sensor.get("event")
+	if event not in EVENT_NAMES:
+		return f"unknown event {event!r}"
+	action = sensor.get("action")
+	if event == "stall":
+		action = "none"
+	elif action not in EVENT_ACTIONS:
+		return f"unknown action {action!r} for event {event}"
+	sensor_id = str(sensor.get("sensor", ""))
+	labels = dict(sensor_name=stripped_name, sensor_id=sensor_id, event=event, action=action)
+	events_counter.labels(**labels).inc()
+	event_last_gauge.labels(**labels).set(time.time())
+	return None
+
+"""
 now we loop around grabbing packets from the network
 """
 while True:
@@ -220,14 +253,25 @@ while True:
 		if not isinstance(sensor, dict):
 			raise TypeError("packet is not a JSON object")
 
-		"""we are only interested in packet types that carry measurements"""
-		if sensor.get("type") not in PACKET_TYPES: continue
+		"""we are only interested in packet types that carry measurements, and events"""
+		packet_type = sensor.get("type")
+		if packet_type not in PACKET_TYPES and packet_type != EVENT_TYPE: continue
 
 		"""work out the sensor name and make it a friendly name"""
 		stripped_name = "".join(sensor["name"].split())
 		if not stripped_name:
 			raise ValueError("empty sensor name")
 		friendly_name = " ".join(re.sub(r"([A-Z])", r" \1", stripped_name).split())
+
+		"""
+		an event is counted and nothing else: it isn't a reading, so it doesn't count as the
+		location being seen, and it doesn't touch the measurement or info metrics
+		"""
+		if packet_type == EVENT_TYPE:
+			reason = record_event(sensor, stripped_name)
+			if reason:
+				log(f"{address}: {stripped_name}: ignoring event: {reason}")
+			continue
 
 		"""optional details, older probes may not send some or all of these"""
 		sensor_id = str(sensor.get("sensor", ""))

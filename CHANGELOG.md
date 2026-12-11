@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 uses version numbers in the style of [Semantic Versioning](https://semver.org/): a major version
 bump means a breaking change to the exported metrics, the CLI or the packets accepted.
 
+## [3.2.0] - 2026-12-11
+
+### Added
+- **Event packets** (`"type": "event"`, from pico-temperature 3.3.0) are now counted. A unit sends them when a sensor stops giving data and the unit tries to fix it. Two new metrics, both labelled `sensor_name`, `sensor_id`, `event` and `action`:
+  - `sensor_events_total`: how many arrived.
+  - `sensor_event_last_timestamp`: when each last arrived. Use this one for alerts.
+- Only known names are counted: events `stall`, `attempt`, `failed` and `recovered`, and actions `restart`, `reinit` and `power_down`. Anything else is logged and ignored.
+- README: an "Event packets" section, and suggested alerts for when `reinit` or `power_down` is used, worked, or didn't work.
+
+### Unchanged
+- Readings are handled exactly as before. An event doesn't count as the location being seen.
+
 ## [3.1.0] - 2026-11-25
 
 ### Added
@@ -116,6 +128,7 @@ Initial release.
   `-p` multicast port, `-h` help.
 - systemd service file, plus a defaults file for passing options to the service.
 
+[3.2.0]: https://github.com/karldyson/prometheus_temperature_exporter/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/karldyson/prometheus_temperature_exporter/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/karldyson/prometheus_temperature_exporter/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/karldyson/prometheus_temperature_exporter/compare/v1.1.0...v2.0.0
